@@ -2,6 +2,10 @@
 title: "dgrpix’s music finds"
 description: "Tracks and albums identified from short videos."
 submissions:
+  - id: "01M9EWQW0JWQVAYQ5VSNAB4NJM"
+    status: "failed"
+    source_url: "https://www.instagram.com/reel/DgIMYPZIR_9/?cnvx=aWVuamdsNnlkcGFz"
+    completed_at: "Dec 9, 2026 · 6:40 PM PST"
   - id: "01M9ETF0XZERRE9SBWJW0REEKT"
     status: "failed"
     source_url: "https://www.instagram.com/reel/DguppwpAtTd/?evlk=N3RzOW51a3VqYWVz"
