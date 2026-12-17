@@ -9,6 +9,14 @@
 /* ---- TRIP CONFIG ------------------------------------------- */
 const ITINERARY = TRIP_CONFIG.itinerary;
 
+/* Optional build-time climatology (tools/tripweather_climo.mjs). Trips
+   without a <trip>.climo.js behave exactly as before. */
+const CLIMO = typeof TRIP_CLIMO !== 'undefined' ? TRIP_CLIMO : null;
+
+/* Lead-time tiers: forecast (0–7 days out), extended (8–15), typical (16+). */
+const FORECAST_DAYS = 16;
+const EXTENDED_FROM = 8;
+
 document.title = TRIP_CONFIG.shipName + ' \u2014 Cruise Weather';
 document.querySelector('.ship-name').innerHTML  = TRIP_CONFIG.shipName;
 document.querySelector('.header-subtitle').innerHTML = TRIP_CONFIG.subtitle;
@@ -81,6 +89,38 @@ function offsetDate(dateStr, days) {
     return `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}-${String(d.getUTCDate()).padStart(2,'0')}`;
 }
 
+function daysOut(dateStr) {
+    return Math.round((parseDateUTC(dateStr) - parseDateUTC(todayStr())) / 86400000);
+}
+
+/* Climatology for a stop, or null if none — or if the itinerary moved the
+   stop since the file was generated (then it needs a rerun, not a guess). */
+function climoFor(stop) {
+    const c = CLIMO && CLIMO.days[stop.date];
+    return c && c.lat === stop.lat && c.lon === stop.lon ? c : null;
+}
+
+/* A representative WMO code for a typical day, so typical cards reuse
+   the same icons and gradients as forecast cards. */
+function typicalWmo(c) {
+    if (c.wet >= 50)   return 61;
+    if (c.cloud < 30)  return 1;
+    if (c.cloud < 60)  return 2;
+    return 3;
+}
+
+function typicalSky(c) {
+    if (c.cloud < 30) return 'Mostly sunny';
+    if (c.cloud < 60) return 'Partly cloudy';
+    return 'Mostly cloudy';
+}
+
+function vsTypical(tempHi, c) {
+    const diff = tempHi - c.hi.avg;
+    if (Math.abs(diff) <= 2) return `Near typical (avg ${c.hi.avg}°)`;
+    return `${Math.abs(diff)}° ${diff > 0 ? 'warmer' : 'cooler'} than typical (avg ${c.hi.avg}°)`;
+}
+
 function windDirLabel(deg) {
     if (deg === null || deg === undefined) return '—';
     const dirs = ['N','NE','E','SE','S','SW','W','NW'];
@@ -129,6 +169,42 @@ async function fetchWeatherForStop(stop) {
         return fetchActualWeatherForStop(stop);
     }
 
+    const out   = daysOut(stop.date);
+    const climo = climoFor(stop);
+
+    /* Beyond the forecast window: no network call, typical weather only. */
+    if (out >= FORECAST_DAYS) return typicalWeather(climo);
+
+    /* Inside the window, a failed forecast falls back to typical if we have it. */
+    try {
+        return await fetchForecastForStop(stop, out, climo);
+    } catch (e) {
+        if (climo) return typicalWeather(climo);
+        throw e;
+    }
+}
+
+function typicalWeather(climo) {
+    if (!climo) return null;
+    return {
+        weatherCode: typicalWmo(climo),
+        tempHi:      climo.hi.avg,
+        tempLo:      climo.lo.avg,
+        isTypical:   true,
+        climo
+    };
+}
+
+/* Open-Meteo rejects bursts with 429 "Too many concurrent requests";
+   one retry after a pause clears it. */
+async function fetchWithRetry(url) {
+    const res = await fetch(url);
+    if (res.status !== 429) return res;
+    await new Promise(r => setTimeout(r, 1500));
+    return fetch(url);
+}
+
+async function fetchForecastForStop(stop, out, climo) {
     const qs = new URLSearchParams({
         latitude:            stop.lat,
         longitude:           stop.lon,
@@ -148,7 +224,7 @@ async function fetchWeatherForStop(stop) {
         forecast_days:       '16'
     });
 
-    const res = await fetch(`https://api.open-meteo.com/v1/forecast?${qs}`);
+    const res = await fetchWithRetry(`https://api.open-meteo.com/v1/forecast?${qs}`);
     if (!res.ok) throw new Error(`HTTP ${res.status} for ${stop.location}`);
     const data = await res.json();
 
@@ -177,7 +253,9 @@ async function fetchWeatherForStop(stop) {
         windDir: data.daily.wind_direction_10m_dominant[idx],
         uv:      data.daily.uv_index_max[idx] != null
                      ? Math.round(data.daily.uv_index_max[idx]) : null,
-        isActual: false,
+        isActual:   false,
+        isExtended: out >= EXTENDED_FROM,
+        climo,
         nearby
     };
 }
@@ -210,7 +288,7 @@ async function fetchActualWeatherForStop(stop) {
         timezone:           'auto'
     });
 
-    const res = await fetch(`https://archive-api.open-meteo.com/v1/archive?${qs}`);
+    const res = await fetchWithRetry(`https://archive-api.open-meteo.com/v1/archive?${qs}`);
     if (!res.ok) return null;
 
     const data = await res.json();
@@ -271,15 +349,24 @@ async function loadWeather() {
     let completed = 0;
     const total = ITINERARY.length;
 
-    const results = await Promise.allSettled(
-        ITINERARY.map(stop =>
-            fetchWeatherForStop(stop).then(w => {
-                completed++;
-                progressEl.textContent = `Loaded ${completed} of ${total} locations\u2026`;
+    /* At most 4 requests in flight \u2014 Open-Meteo 429s larger bursts. */
+    const results = [];
+    const queue   = ITINERARY.slice();
+    async function worker() {
+        while (queue.length) {
+            const stop = queue.shift();
+            try {
+                const w = await fetchWeatherForStop(stop);
                 if (w) weatherStore[stop.date] = w;
-            })
-        )
-    );
+                results.push({ status: 'fulfilled' });
+            } catch (e) {
+                results.push({ status: 'rejected' });
+            }
+            completed++;
+            progressEl.textContent = `Loaded ${completed} of ${total} locations\u2026`;
+        }
+    }
+    await Promise.all([1, 2, 3, 4].map(worker));
 
     const allFailed = results.every(r => r.status === 'rejected');
     if (allFailed) {
@@ -305,7 +392,25 @@ function renderItinerary() {
     const container = document.getElementById('itinerary');
     container.innerHTML = '';
     const today = todayStr();
-    ITINERARY.forEach((stop, i) => container.appendChild(buildCard(stop, i, today)));
+    const firstTypical = CLIMO ? ITINERARY.findIndex(s => daysOut(s.date) >= FORECAST_DAYS) : -1;
+    ITINERARY.forEach((stop, i) => {
+        if (i === firstTypical) container.appendChild(buildHorizonDivider());
+        container.appendChild(buildCard(stop, i, today));
+    });
+}
+
+/* ---- FORECAST HORIZON DIVIDER ----------------------------- */
+function buildHorizonDivider() {
+    const lastForecast = offsetDate(todayStr(), FORECAST_DAYS - 1);
+    const el = document.createElement('div');
+    el.className = 'horizon-divider';
+    el.setAttribute('role', 'separator');
+    el.innerHTML = `
+        <span class="horizon-line"></span>
+        <span class="horizon-text">Forecast ends ${shortDayName(lastForecast)}, ${shortDate(lastForecast)}
+            &middot; later days show typical weather (${CLIMO.years})</span>
+        <span class="horizon-line"></span>`;
+    return el;
 }
 
 /* ---- BUILD A SINGLE DAY CARD ------------------------------ */
@@ -341,7 +446,36 @@ function buildCard(stop, idx, today) {
 
     /* Main weather block */
     let mainHtml;
-    if (weather) {
+    if (weather && weather.isTypical) {
+        const c = weather.climo;
+        mainHtml = `
+            <div class="weather-icon-temp">
+                <div class="weather-emoji">${info.emoji}</div>
+                <div class="temp-block">
+                    <div class="temp-high">${c.hi.avg}<span class="temp-unit">°</span></div>
+                    <div class="temp-low">Low ${c.lo.avg}°F</div>
+                    <div class="temp-range">Usually ${c.hi.p10}–${c.hi.p90}°</div>
+                </div>
+            </div>
+            <div class="weather-condition">Typically ${typicalSky(c).toLowerCase()}</div>
+            <div class="detail-chips">
+                <div class="chip">
+                    <span class="chip-icon">💨</span>
+                    <span class="chip-value">${c.wind}<small> mph</small></span>
+                    <span class="chip-label">Typical Wind</span>
+                </div>
+                <div class="chip">
+                    <span class="chip-icon">🌧️</span>
+                    <span class="chip-value">${Math.round(c.wet / 10)}<small> in 10</small></span>
+                    <span class="chip-label">Rainy Days</span>
+                </div>
+                <div class="chip">
+                    <span class="chip-icon">☁️</span>
+                    <span class="chip-value">${c.cloud}<small>%</small></span>
+                    <span class="chip-label">Cloud Cover</span>
+                </div>
+            </div>`;
+    } else if (weather) {
         const uv    = uvLabel(weather.uv);
         const wdir  = windDirLabel(weather.windDir);
         const windChipLabel = weather.isActual ? `Avg Wind ${wdir}` : `Wind ${wdir}`;
@@ -359,6 +493,7 @@ function buildCard(stop, idx, today) {
                 </div>
             </div>
             <div class="weather-condition">${info.label}</div>
+            ${weather.climo ? `<div class="vs-typical">${vsTypical(weather.tempHi, weather.climo)}</div>` : ''}
             <div class="detail-chips">
                 <div class="chip">
                     <span class="chip-icon">💨</span>
@@ -411,11 +546,19 @@ function buildCard(stop, idx, today) {
                 </div>`;
         }).join('');
         miniFcHtml = `<div class="mini-forecast">${slots}</div>`;
+    } else if (weather && weather.isTypical) {
+        const arrives = offsetDate(stop.date, -(FORECAST_DAYS - 1));
+        miniFcHtml = `
+            <div class="typical-footnote">
+                10-year typical &middot; ${weather.climo.n} days sampled &middot;
+                forecast arrives ${shortDate(arrives)}
+            </div>`;
     }
 
     /* Assemble card */
     const card = document.createElement('div');
-    card.className = 'day-card' + (isToday ? ' is-today' : '');
+    card.className = 'day-card' + (isToday ? ' is-today' : '')
+                   + (weather && weather.isTypical ? ' is-typical' : '');
     card.setAttribute('role', 'listitem');
     card.setAttribute('aria-label', `Day ${stop.day}: ${stop.location}`);
 
@@ -426,6 +569,8 @@ function buildCard(stop, idx, today) {
                 <div class="card-day-info">
                     ${isToday ? '<div class="today-flag">&#9654; Today</div>' : ''}
                     ${weather && weather.isActual ? '<div class="actual-flag">&#10003; Actual</div>' : ''}
+                    ${weather && weather.isExtended ? '<div class="extended-flag">&#9684; Extended forecast</div>' : ''}
+                    ${weather && weather.isTypical ? '<div class="typical-flag">&asymp; Typical</div>' : ''}
                     <div class="day-number-label">Day ${stop.day}</div>
                     <div class="day-date-label">${shortDayName(stop.date)}, ${shortDate(stop.date)}</div>
                 </div>
