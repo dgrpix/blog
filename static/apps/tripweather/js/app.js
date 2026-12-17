@@ -394,21 +394,26 @@ function renderItinerary() {
     const today = todayStr();
     const firstTypical = CLIMO ? ITINERARY.findIndex(s => daysOut(s.date) >= FORECAST_DAYS) : -1;
     ITINERARY.forEach((stop, i) => {
-        if (i === firstTypical) container.appendChild(buildHorizonDivider());
+        if (i === firstTypical) container.appendChild(buildHorizonDivider(i === 0 ? stop : null));
         container.appendChild(buildCard(stop, i, today));
     });
 }
 
 /* ---- FORECAST HORIZON DIVIDER ----------------------------- */
-function buildHorizonDivider() {
+/* firstStop is set when the whole trip is still beyond the forecast window. */
+function buildHorizonDivider(firstStop) {
     const lastForecast = offsetDate(todayStr(), FORECAST_DAYS - 1);
+    const text = firstStop
+        ? `Whole trip is beyond the 16-day forecast &middot; typical weather (${CLIMO.years})
+            &middot; first forecast arrives ${shortDate(offsetDate(firstStop.date, -(FORECAST_DAYS - 1)))}`
+        : `Forecast ends ${shortDayName(lastForecast)}, ${shortDate(lastForecast)}
+            &middot; later days show typical weather (${CLIMO.years})`;
     const el = document.createElement('div');
     el.className = 'horizon-divider';
     el.setAttribute('role', 'separator');
     el.innerHTML = `
         <span class="horizon-line"></span>
-        <span class="horizon-text">Forecast ends ${shortDayName(lastForecast)}, ${shortDate(lastForecast)}
-            &middot; later days show typical weather (${CLIMO.years})</span>
+        <span class="horizon-text">${text}</span>
         <span class="horizon-line"></span>`;
     return el;
 }
